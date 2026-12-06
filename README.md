@@ -49,3 +49,12 @@ room.sendAudioChunk(opusBytes);    // feed MediaRecorder/AudioRecord output
 room.listenAudio();                // or listener only
 // speaker audio arrives via onSpeakerAudio(speakerId, chunk) → decode/play
 ```
+
+## Realtime bus (presence · DMs · custom events)
+
+```java
+room.connect("riya");                    // named presence
+// callbacks: onUsers(roster), onJoin(id,user), onLeave(id), onDM(from,json), onEvent(type,json)
+room.sendEvent("typing");                              // any custom type ≤32 chars
+room.sendDM(otherClientId, new JSONObject().put("text","hi"));
+```

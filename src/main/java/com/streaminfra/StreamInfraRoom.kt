@@ -38,6 +38,7 @@ class StreamInfraRoom(
 
     data class ChatMessage(val user: String, val text: String, val ts: Long)
     data class Speaker(val id: String, val name: String)
+    data class RosterUser(val id: String, val user: String)
 
     interface Listener {
         fun onChat(msg: ChatMessage) {}
@@ -50,6 +51,15 @@ class StreamInfraRoom(
         fun onJoinedAudio(speakerId: String) {}
         /** Audio frame from a remote speaker: speakerId + WebM/Opus bytes. Feed to your player. */
         fun onSpeakerAudio(speakerId: String, chunk: ByteArray) {}
+        // ---- realtime bus ----
+        /** Full presence roster (from hello) + your own clientId on [StreamInfraRoom.clientId]. */
+        fun onUsers(list: List<RosterUser>) {}
+        fun onJoin(id: String, user: String) {}
+        fun onLeave(id: String) {}
+        /** Private message addressed to you. */
+        fun onDM(from: String?, json: JSONObject) {}
+        /** Any custom event type sent via sendEvent — typing, gifts, game state… */
+        fun onEvent(type: String, json: JSONObject) {}
         fun onError(t: Throwable) {}
     }
 
@@ -60,6 +70,13 @@ class StreamInfraRoom(
     private var audioWs: WebSocket? = null
     @Volatile private var closed = false
 
+    /** Your client id — set after connect/hello. */
+    @Volatile var clientId: String? = null
+        private set
+    /** Current presence roster — updated by join/leave events. */
+    val users = CopyOnWriteArrayList<RosterUser>()
+    private var chatUser = "anon"
+
     fun addListener(l: Listener) = listeners.add(l)
     fun removeListener(l: Listener) = listeners.remove(l)
     fun setListener(l: Listener) { listeners.clear(); listeners.add(l) }
@@ -67,18 +84,37 @@ class StreamInfraRoom(
     private fun emit(f: (Listener) -> Unit) =
         listeners.forEach { runCatching { f(it) } }
 
-    // ---------------- chat + presence ----------------
-    fun connect() {
+    // ---------------- realtime bus: chat + presence + DMs + custom events ----------------
+    @JvmOverloads
+    fun connect(user: String = "anon") {
         if (closed) return
-        ws = client.newWebSocket(Request.Builder().url(chatUrl).build(), object : WebSocketListener() {
+        chatUser = user
+        val sep = if (chatUrl.contains('?')) '&' else '?' // private urls carry ?exp&sig
+        val url = "$chatUrl${sep}user=${java.net.URLEncoder.encode(user, "UTF-8")}"
+        ws = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) = handleJson(text)
-            override fun onFailure(webSocket: WebSocket, t: Throwable, r: Response?) = scheduleReconnect { connect() }
-            override fun onClosed(webSocket: WebSocket, c: Int, r: String) { if (!closed) scheduleReconnect { connect() } }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, r: Response?) = scheduleReconnect { connect(chatUser) }
+            override fun onClosed(webSocket: WebSocket, c: Int, r: String) { if (!closed) scheduleReconnect { connect(chatUser) } }
         })
     }
 
+    @JvmOverloads
     fun sendChat(text: String, user: String = "anon") {
         ws?.send(JSONObject().put("type", "chat").put("user", user).put("text", text).toString())
+    }
+
+    /** Broadcast a custom event — all sockets get it via [Listener.onEvent] with from+ts added. Type ≤32 chars. */
+    @JvmOverloads
+    fun sendEvent(type: String, data: JSONObject = JSONObject()) {
+        data.put("type", type)
+        ws?.send(data.toString())
+    }
+
+    /** Private message to one client id (see [users] roster). */
+    @JvmOverloads
+    fun sendDM(to: String, data: JSONObject = JSONObject()) {
+        data.put("to", to)
+        sendEvent("dm", data)
     }
 
     // ---------------- audio room ----------------
@@ -119,8 +155,17 @@ class StreamInfraRoom(
             val m = JSONObject(raw)
             when (m.optString("type")) {
                 "hello" -> {
+                    clientId = m.optString("id", null)
                     emit { it.onLive(m.optBoolean("live")) }
                     emit { it.onViewers(m.optInt("viewers")) }
+                    m.optJSONArray("users")?.let { arr ->
+                        users.clear()
+                        (0 until arr.length()).forEach { i ->
+                            val u = arr.getJSONObject(i)
+                            users.add(RosterUser(u.optString("id"), u.optString("user")))
+                        }
+                        emit { it.onUsers(users.toList()) }
+                    }
                     val h = m.optJSONArray("history")?.let { arr ->
                         (0 until arr.length()).map { i ->
                             val c = arr.getJSONObject(i)
@@ -143,7 +188,20 @@ class StreamInfraRoom(
                 "joined" -> emit { it.onJoinedAudio(m.optString("speakerId")) }
                 "speaker_join" -> emit { it.onSpeakerJoin(Speaker(m.optString("id"), m.optString("name"))) }
                 "speaker_leave" -> emit { it.onSpeakerLeave(m.optString("id")) }
+                "join" -> {
+                    users.add(RosterUser(m.optString("id"), m.optString("user")))
+                    emit { it.onJoin(m.optString("id"), m.optString("user")) }
+                }
+                "leave" -> {
+                    users.removeAll { u -> u.id == m.optString("id") }
+                    emit { it.onLeave(m.optString("id")) }
+                }
+                "dm" -> emit { it.onDM(m.optString("from", null), m) }
                 "error" -> emit { it.onError(Exception(m.optString("error"))) }
+                else -> {
+                    val t = m.optString("type")
+                    if (t.isNotEmpty()) emit { it.onEvent(t, m) }
+                }
             }
         }
     }

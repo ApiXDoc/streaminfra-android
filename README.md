@@ -1,6 +1,6 @@
 # streaminfra-android
 
-Android SDK (Kotlin, Java-friendly) for StreamInfra — watch live streams, chat, audio rooms.
+Android SDK (Kotlin, Java-friendly) for StreamInfra — watch live streams, broadcast from the phone, chat, audio rooms.
 
 ## Install (source module for now; Maven/JitPack coming)
 
@@ -8,7 +8,7 @@ Android SDK (Kotlin, Java-friendly) for StreamInfra — watch live streams, chat
 git clone https://github.com/ApiXDoc/streaminfra-android.git
 ```
 `settings.gradle`: `include(":streaminfra-android")` → `implementation(project(":streaminfra-android"))`
-or copy `src/main/java/com/streaminfra/StreamInfraRoom.kt` into your app (only dep: OkHttp).
+or copy `src/main/java/com/streaminfra/` into your app (deps: OkHttp + CameraX for broadcasting).
 
 ## Usage — Kotlin
 
@@ -40,6 +40,31 @@ room.setListener(new StreamInfraRoom.Listener() {
 });
 room.connect();
 ```
+
+## Broadcast from the phone
+
+CameraX capture + MediaCodec (H.264/AAC) → EBML mux → `POST /ingest` —
+the phone emits WebM chunks directly; no third-party RTC.
+
+```kotlin
+val bc = StreamInfraBroadcaster(context)
+
+// preview — any CameraX PreviewView in your layout, attach before or after start
+bc.attachPreviewSurface(previewView)
+
+bc.start(mapOf(
+    "url" to "https://YOUR-WORKER/ingest/TENANT/CHANNEL",
+    "front" to true, "width" to 1280, "height" to 720, "fps" to 30,
+)) { ok, err -> /* on main thread */ }
+
+bc.switchCamera()
+bc.setAudioEnabled(false)   // mute
+bc.setVideoEnabled(false)   // camera off (preview keeps running)
+bc.stats()                  // {seq, queued, running}
+bc.stop()                   // flushes tail chunk + DELETEs the stream
+```
+
+Needs `CAMERA` + `RECORD_AUDIO` permissions granted before `start`.
 
 ## Audio room
 
